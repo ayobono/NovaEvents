@@ -1779,3 +1779,184 @@ fn test_end_event_blocked_while_paused() {
     client.end_event(&organizer, &event_id);
     assert_eq!(client.get_event(&event_id).status, EventStatus::Ended);
 }
+
+// ─── get_events_by_organizer ordering and edge-case tests (#153) ─────────────
+
+#[test]
+fn test_get_events_by_organizer_preserves_insertion_order() {
+    // IDs must come back in the order they were created, not sorted or reversed.
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+
+    let ids: soroban_sdk::Vec<u32> = soroban_sdk::vec![
+        &env,
+        create_test_event(&env, &client, &organizer),
+        create_test_event(&env, &client, &organizer),
+        create_test_event(&env, &client, &organizer),
+        create_test_event(&env, &client, &organizer),
+        create_test_event(&env, &client, &organizer),
+    ];
+
+    let returned = client.get_events_by_organizer(&organizer);
+    assert_eq!(returned.len(), 5);
+    for i in 0..5_u32 {
+        assert_eq!(returned.get(i).unwrap(), ids.get(i).unwrap());
+    }
+}
+
+#[test]
+fn test_get_events_by_organizer_includes_ended_and_cancelled_events() {
+    // Ended and cancelled events must still appear in the organizer index.
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+
+    let active_id = create_test_event(&env, &client, &organizer);
+    let ended_id = create_test_event(&env, &client, &organizer);
+    let cancelled_id = create_test_event(&env, &client, &organizer);
+
+    client.end_event(&organizer, &ended_id);
+    client.cancel_event(&organizer, &cancelled_id);
+
+    let events = client.get_events_by_organizer(&organizer);
+    assert_eq!(events.len(), 3);
+    assert!(events.contains(active_id));
+    assert!(events.contains(ended_id));
+    assert!(events.contains(cancelled_id));
+}
+
+#[test]
+fn test_get_events_by_organizer_many_organizers_no_cross_contamination() {
+    // With many organizers each owning several events, every organizer's list
+    // must contain exactly their own events and no others.
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+
+    let organizer_a = Address::generate(&env);
+    let organizer_b = Address::generate(&env);
+    let organizer_c = Address::generate(&env);
+
+    // A gets 3, B gets 2, C gets 1
+    let a0 = create_test_event(&env, &client, &organizer_a);
+    let b0 = create_test_event(&env, &client, &organizer_b);
+    let a1 = create_test_event(&env, &client, &organizer_a);
+    let c0 = create_test_event(&env, &client, &organizer_c);
+    let b1 = create_test_event(&env, &client, &organizer_b);
+    let a2 = create_test_event(&env, &client, &organizer_a);
+
+    let a_events = client.get_events_by_organizer(&organizer_a);
+    assert_eq!(a_events.len(), 3);
+    assert!(a_events.contains(a0));
+    assert!(a_events.contains(a1));
+    assert!(a_events.contains(a2));
+    assert!(!a_events.contains(b0));
+    assert!(!a_events.contains(c0));
+
+    let b_events = client.get_events_by_organizer(&organizer_b);
+    assert_eq!(b_events.len(), 2);
+    assert!(b_events.contains(b0));
+    assert!(b_events.contains(b1));
+    assert!(!b_events.contains(a0));
+
+    let c_events = client.get_events_by_organizer(&organizer_c);
+    assert_eq!(c_events.len(), 1);
+    assert!(c_events.contains(c0));
+}
+
+#[test]
+fn test_get_events_by_organizer_single_event_detail_accessible() {
+    // Returned IDs must be valid: get_event must succeed for every ID in the list.
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, _, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+
+    create_test_event(&env, &client, &organizer);
+    create_test_event(&env, &client, &organizer);
+
+    let events = client.get_events_by_organizer(&organizer);
+    for i in 0..events.len() {
+        let event_id = events.get(i).unwrap();
+        let event = client.get_event(&event_id);
+        assert_eq!(event.organizer, organizer);
+    }
+}
+
+// ─── Ticket count and ticket_count after bulk purchase tests (#153) ───────────
+
+#[test]
+fn test_ticket_count_matches_all_purchase_methods() {
+    // ticket_count must reflect both buy_ticket and buy_tickets calls.
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    token_admin.mint(&buyer, &1_000_000_000_i128);
+
+    let event_id = create_test_event(&env, &client, &organizer);
+
+    assert_eq!(client.ticket_count(&event_id), 0);
+
+    client.buy_ticket(&buyer, &event_id, &0);
+    assert_eq!(client.ticket_count(&event_id), 1);
+
+    client.buy_tickets(&buyer, &event_id, &0, &4);
+    assert_eq!(client.ticket_count(&event_id), 5);
+}
+
+// ─── get_event_summary with zero sponsorship or zero tickets (#153) ───────────
+
+#[test]
+fn test_get_event_summary_tickets_only() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let buyer = Address::generate(&env);
+    token_admin.mint(&buyer, &100_000_000_i128);
+
+    let event_id = create_test_event(&env, &client, &organizer);
+    // Buy one General (1 USDC) and one VIP (5 USDC).
+    client.buy_ticket(&buyer, &event_id, &0);
+    client.buy_ticket(&buyer, &event_id, &1);
+
+    let summary = client.get_event_summary(&event_id);
+    assert_eq!(summary.ticket_revenue, 60_000_000_i128);
+    assert_eq!(summary.sponsorship_total, 0);
+    assert_eq!(summary.total_collected, 60_000_000_i128);
+    assert_eq!(summary.total_paid_out, 0);
+    assert_eq!(summary.balance, 60_000_000_i128);
+    assert_eq!(summary.total_collected, summary.total_paid_out + summary.balance);
+}
+
+#[test]
+fn test_get_event_summary_sponsorship_only() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (_, token_admin, _, client) = setup(&env);
+    let organizer = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    token_admin.mint(&sponsor, &100_000_000_i128);
+
+    let event_id = create_test_event(&env, &client, &organizer);
+    client.sponsor_event(&sponsor, &event_id, &50_000_000_i128);
+
+    let summary = client.get_event_summary(&event_id);
+    assert_eq!(summary.ticket_revenue, 0);
+    assert_eq!(summary.sponsorship_total, 50_000_000_i128);
+    assert_eq!(summary.total_collected, 50_000_000_i128);
+    assert_eq!(summary.balance, 50_000_000_i128);
+    assert_eq!(summary.total_collected, summary.total_paid_out + summary.balance);
+}
